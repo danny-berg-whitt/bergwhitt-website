@@ -1,0 +1,163 @@
+# Checks the published site: W3C standards, that the live site serves exactly
+# the files in docs/, HTTPS and redirects. Runs on every update, daily and on
+# demand; the README's "Verify site" badge shows the latest result.
+# Every curl call retries on timeouts and temporary server errors (429, 5xx;
+# never a 404), so a passing hiccup at GitHub doesn't fail the run.
+name: Verify site
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify
+  cancel-in-progress: true
+
+env:
+  # W3C Nu HTML Checker (https://github.com/validator/validator), as published
+  # on npm. Pinned by version and integrity hash.
+  VNU_VERSION: "26.11.20"
+  VNU_INTEGRITY: "sha512-sI9L9VFiYEWl6YuFNDRQQHM8PjI3+T900tJTEXwjqsmMtfCqtbDI9mo+SC0RF4DTOJFrpEC0Vd5rYZgi/9Os4g=="
+
+jobs:
+  standards:
+    name: W3C HTML, CSS and SVG
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Get the W3C Nu HTML Checker
+        run: |
+          curl --retry 3 --retry-delay 5 -fsSL -o "$RUNNER_TEMP/vnu.tgz" "https://registry.npmjs.org/vnu-jar/-/vnu-jar-${VNU_VERSION}.tgz"
+          got="sha512-$(openssl dgst -sha512 -binary "$RUNNER_TEMP/vnu.tgz" | base64 -w0)"
+          if [ "$got" != "$VNU_INTEGRITY" ]; then
+            echo "Checker download does not match its pinned hash" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/vnu"
+          tar -xzf "$RUNNER_TEMP/vnu.tgz" -C "$RUNNER_TEMP/vnu"
+          echo "VNU_JAR=$RUNNER_TEMP/vnu/package/build/dist/vnu.jar" >> "$GITHUB_ENV"
+          java -version
+
+      - name: Check the pages (HTML)
+        run: java -jar "$VNU_JAR" --errors-only --skip-non-html docs
+
+      - name: Check the stylesheet (CSS)
+        run: find docs -name '*.css' -print0 | xargs -0 -r java -jar "$VNU_JAR" --errors-only --also-check-css
+
+      - name: Check the images (SVG)
+        run: find docs -name '*.svg' -print0 | xargs -0 -r java -jar "$VNU_JAR" --errors-only --also-check-svg
+
+  live:
+    name: Live site, HTTPS and addresses
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Wait until the site serves this version
+        run: |
+          domain=$(tr -d ' \r\n' < docs/CNAME)
+          echo "DOMAIN=$domain" >> "$GITHUB_ENV"
+          # A query string the CDN has not cached yet, so each check reaches the site itself.
+          echo "BUST=verify=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+          # Wait for every file, not just the home page: a deploy that leaves the
+          # home page unchanged must not start the checks while GitHub is still
+          # publishing the files that did change.
+          cd docs
+          stale() { # prints the first file the site doesn't serve as in docs/ yet
+            while IFS= read -r -d '' f; do
+              path=${f#.}
+              case "$path" in /CNAME|/.nojekyll) continue ;; esac
+              want=$(sha256sum "$f" | cut -d' ' -f1)
+              got=$(curl --retry 3 --retry-delay 5 -fsS "https://$domain$path?wait=${GITHUB_RUN_ID}-$1" | sha256sum | cut -d' ' -f1 || true)
+              if [ "$got" != "$want" ]; then echo "$path"; return; fi
+            done < <(find . -type f -print0 | sort -z)
+          }
+          for attempt in $(seq 1 60); do
+            waiting=$(stale "$attempt")
+            if [ -z "$waiting" ]; then
+              echo "https://$domain/ serves every file of this version"
+              exit 0
+            fi
+            echo "waiting for $waiting"
+            sleep 20
+          done
+          echo "https://$domain/ did not serve this version within 20 minutes (last waiting for $waiting)" >&2
+          exit 1
+
+      - name: Every file in docs/ is served unchanged
+        run: |
+          failed=0
+          check() { # $1 = address path, $2 = local file
+            want=$(sha256sum "$2" | cut -d' ' -f1)
+            got=$(curl --retry 3 --retry-delay 5 -fsS "https://$DOMAIN$1?$BUST" | sha256sum | cut -d' ' -f1 || true)
+            if [ "$got" = "$want" ]; then echo "ok   $1"; else echo "FAIL $1 (does not match $2)"; failed=1; fi
+          }
+          cd docs
+          while IFS= read -r -d '' f; do
+            path=${f#.}
+            case "$path" in /CNAME|/.nojekyll) continue ;; esac
+            check "$path" "$f"
+            case "$path" in
+              */index.html) check "${path%index.html}" "$f" ;;
+            esac
+          done < <(find . -type f -print0 | sort -z)
+          exit $failed
+
+      - name: HTTPS certificates
+        run: |
+          failed=0
+          for host in "$DOMAIN" "www.$DOMAIN"; do
+            # curl checks the certificate chain and that it matches the host name.
+            if ! curl --retry 3 --retry-delay 5 -sS -o /dev/null "https://$host/"; then echo "FAIL $host: certificate not valid"; failed=1; continue; fi
+            if echo | openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null \
+                 | openssl x509 -noout -checkend $((21 * 86400)) > /dev/null; then
+              echo "ok   $host (valid for at least 21 more days)"
+            else
+              echo "FAIL $host: certificate expires within 21 days"; failed=1
+            fi
+          done
+          exit $failed
+
+      - name: Redirects and the 404 page
+        run: |
+          failed=0
+          expect() { # $1 = address, $2 = expected "code location"
+            got=$(curl --retry 3 --retry-delay 5 -s -o /dev/null -w '%{http_code} %{redirect_url}' "$1")
+            if [ "$got" = "$2" ]; then echo "ok   $1 -> $2"; else echo "FAIL $1 -> $got (expected $2)"; failed=1; fi
+          }
+          expect "http://$DOMAIN/" "301 https://$DOMAIN/"
+          expect "https://www.$DOMAIN/" "301 https://$DOMAIN/"
+          expect "http://www.$DOMAIN/" "301 https://$DOMAIN/"
+          # Each page lives at <path>/; its address without the slash redirects there.
+          while IFS= read -r -d '' f; do
+            page=${f#docs}
+            page=${page%index.html}
+            [ "$page" = / ] && continue
+            bare=${page%/}
+            first=$(curl --retry 3 --retry-delay 5 -s -o /dev/null -w '%{http_code}' "https://$DOMAIN$bare")
+            final=$(curl --retry 3 --retry-delay 5 -sL -o /dev/null -w '%{http_code} %{url_effective}' "https://$DOMAIN$bare")
+            if [ "$first" = 301 ] && [ "$final" = "200 https://$DOMAIN$page" ]; then
+              echo "ok   https://$DOMAIN$bare -> https://$DOMAIN$page"
+            else
+              echo "FAIL https://$DOMAIN$bare -> $first, ends at $final (expected 301, then 200 https://$DOMAIN$page)"; failed=1
+            fi
+          done < <(find docs -name index.html -print0 | sort -z)
+          missing="https://$DOMAIN/no-such-page-$GITHUB_RUN_ID"
+          expect "$missing" "404 "
+          if [ "$(curl --retry 3 --retry-delay 5 -s "$missing" | sha256sum)" = "$(sha256sum < docs/404.html)" ]; then
+            echo "ok   unknown addresses get the site's 404 page"
+          else
+            echo "FAIL unknown addresses do not get docs/404.html"; failed=1
+          fi
+          exit $failed
